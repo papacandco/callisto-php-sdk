@@ -68,9 +68,15 @@ final class CallistoIntegration
     /**
      * Report a framework-caught exception (best-effort, never throws). No-ops
      * when reporting is disabled or {@see shouldReport} rejects the throwable.
-     * The source window stays on (these are real application exceptions whose
-     * request carries only method/path, never a body), so the dashboard shows
-     * the failing code with the error line in focus.
+     * The source window stays on unless `sendSourceContext` is off (these are
+     * real application exceptions whose request carries no body), so the
+     * dashboard shows the failing code with the error line in focus.
+     *
+     * The user is set on every capture, to null when the request has none: in
+     * a persistent runtime (Octane, RoadRunner, a queue worker) the reporter
+     * outlives the request, and an anonymous request must not inherit the
+     * previous request's user. The e-mail is dropped unless `sendDefaultPii`
+     * is on; the id is kept.
      *
      * @param array{method:string,path:string}|null $request inbound request
      * @param array<string, mixed>|null             $user    affected user
@@ -85,11 +91,33 @@ final class CallistoIntegration
             return;
         }
 
-        if ($user !== null && $user !== []) {
-            $this->reporter->setUser($user);
+        $this->reporter->setUser($this->eventUser($user));
+        $this->reporter->captureException($e, $level, null, $request);
+    }
+
+    /**
+     * Clear the user context. The framework bridges call it when a request ends
+     * (Laravel `terminating`, Symfony `kernel.terminate`).
+     */
+    public function endRequest(): void
+    {
+        $this->reporter->setUser(null);
+    }
+
+    /**
+     * @param array<string, mixed>|null $user
+     * @return array<string, mixed>|null
+     */
+    private function eventUser(?array $user): ?array
+    {
+        if ($user === null) {
+            return null;
+        }
+        if (!$this->reporter->sendsDefaultPii()) {
+            unset($user['email']);
         }
 
-        $this->reporter->captureException($e, $level, null, $request);
+        return $user === [] ? null : $user;
     }
 
     /**
@@ -154,7 +182,8 @@ final class CallistoIntegration
 
     /**
      * Distil a framework user object into the reporter's {id, email} shape, or
-     * null when nothing usable is present. Duck-typed so it works across
+     * null when nothing usable is present. {@see captureUnhandled} drops the
+     * e-mail again unless `sendDefaultPii` is on. Duck-typed so it works across
      * frameworks: it prefers the Laravel Authenticatable contract
      * (getAuthIdentifier()), falling back to a public ->id, plus a public ->email.
      *

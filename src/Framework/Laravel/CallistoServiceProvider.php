@@ -21,6 +21,11 @@ use Throwable;
  * replacing it, so Laravel's own logging/rendering is untouched. Client-error
  * (4xx) HTTP exceptions are filtered out by {@see CallistoIntegration::shouldReport}.
  *
+ * The user is set on every capture (null when unauthenticated) and cleared
+ * when the application terminates, so a long-lived worker (Octane, queue) never
+ * reports one request's user on another's error. The e-mail is sent only with
+ * `services.callisto.send_default_pii` / CALLISTO_SEND_DEFAULT_PII=true.
+ *
  * Requires the host app to provide laravel/framework (illuminate/*); the SDK
  * declares it only under "suggest".
  */
@@ -35,8 +40,17 @@ final class CallistoServiceProvider extends ServiceProvider
             $environment = $config['environment']
                 ?? (getenv('CALLISTO_ENVIRONMENT') ?: null)
                 ?? (method_exists($app, 'environment') ? $app->environment() : null);
+            // null falls back to CALLISTO_SEND_SOURCE_CONTEXT / CALLISTO_SEND_DEFAULT_PII.
+            $sourceContext = $config['callisto']['send_source_context'] ?? null;
+            $defaultPii = $config['callisto']['send_default_pii'] ?? null;
 
-            return CallistoIntegration::fromReporter(new ErrorReporter($dsn, $environment));
+            return CallistoIntegration::fromReporter(new ErrorReporter(
+                $dsn,
+                $environment,
+                null,
+                is_bool($sourceContext) ? $sourceContext : null,
+                is_bool($defaultPii) ? $defaultPii : null,
+            ));
         });
     }
 
@@ -57,6 +71,14 @@ final class CallistoServiceProvider extends ServiceProvider
         $handler->reportable(function (Throwable $e) use ($integration): void {
             $integration->captureUnhandled($e, $this->requestContext(), $this->userContext());
         });
+
+        // Octane and queue workers reuse this singleton: forget the user when
+        // the request (or job) ends.
+        if (method_exists($this->app, 'terminating')) {
+            $this->app->terminating(static function () use ($integration): void {
+                $integration->endRequest();
+            });
+        }
     }
 
     /**
@@ -96,7 +118,8 @@ final class CallistoServiceProvider extends ServiceProvider
     }
 
     /**
-     * The authenticated user as {id, email}, or null when unauthenticated.
+     * The authenticated user as {id, email}, or null when unauthenticated (the
+     * e-mail is sent only with `sendDefaultPii`).
      *
      * @return array<string, mixed>|null
      */

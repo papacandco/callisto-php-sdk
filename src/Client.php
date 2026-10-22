@@ -13,6 +13,8 @@ use Callisto\Sdk\Resource\Notify;
 use Callisto\Sdk\Resource\Otp;
 use Callisto\Sdk\Resource\Sms;
 use Callisto\Sdk\Resource\WhatsApp;
+use Callisto\Sdk\Support\SecretMasker;
+use Callisto\Sdk\Support\Warning;
 use GuzzleHttp\Client as GuzzleClient;
 use Throwable;
 
@@ -22,7 +24,8 @@ final class Client
      * Log shipping to callisto-logs. Built from the logs* arguments (or the
      * CALLISTO_LOGS_* env vars); a no-op logger when no Logs key resolves. It
      * never uses the messaging credentials, and its key never reaches the
-     * messaging API.
+     * messaging API. Invalid logs settings never make the client throw: the
+     * logger is then disabled and one E_USER_WARNING is emitted.
      */
     public readonly Logger $logs;
 
@@ -50,6 +53,8 @@ final class Client
         ?string $logsEndpoint = null,
         ?string $serviceName = null,
         ?LogsSender $logsSender = null,
+        ?bool $sendSourceContext = null,
+        ?bool $sendDefaultPii = null,
     ) {
         $config = Config::resolve(
             $clientId,
@@ -60,15 +65,21 @@ final class Client
             $captureUnhandled,
             $environment,
         );
-        $this->reporter = new ErrorReporter($config->errorDsn, $config->environment, $errorSender);
+        $this->reporter = new ErrorReporter(
+            $config->errorDsn,
+            $config->environment,
+            $errorSender,
+            $sendSourceContext,
+            $sendDefaultPii,
+        );
         $this->transport = new Transport($config, $httpClient, $this->reporter);
-        $this->logs = new Logger(
-            accessKey: $logsAccessKey,
-            secret: $logsSecret,
-            endpoint: $logsEndpoint,
-            serviceName: $serviceName,
-            environment: $config->environment,
-            sender: $logsSender,
+        $this->logs = self::buildLogger(
+            $logsAccessKey,
+            $logsSecret,
+            $logsEndpoint,
+            $serviceName,
+            $config->environment,
+            $logsSender,
         );
 
         if ($config->captureUnhandled && $this->reporter->isEnabled()) {
@@ -161,6 +172,40 @@ final class Client
     {
         $this->reporter->flush();
         $this->logs->close();
+    }
+
+    /**
+     * The logs settings belong to another product: a bad CALLISTO_LOGS_* value
+     * must not take SMS/OTP down. Unlike a standalone {@see Logger}, which
+     * fails fast, the client falls back to a disabled logger and warns once.
+     * The Logger's messages never quote the key or the secret; they are masked
+     * again here all the same.
+     */
+    private static function buildLogger(
+        ?string $accessKey,
+        ?string $secret,
+        ?string $endpoint,
+        ?string $serviceName,
+        ?string $environment,
+        ?LogsSender $sender,
+    ): Logger {
+        try {
+            return new Logger(
+                accessKey: $accessKey,
+                secret: $secret,
+                endpoint: $endpoint,
+                serviceName: $serviceName,
+                environment: $environment,
+                sender: $sender,
+            );
+        } catch (Throwable $e) {
+            $reason = $e instanceof \InvalidArgumentException
+                ? SecretMasker::maskLine($e->getMessage())
+                : 'Callisto: the logger could not be built.';
+            Warning::emit('Callisto: logs disabled, invalid logs configuration. ' . $reason);
+
+            return Logger::disabled();
+        }
     }
 
     /**

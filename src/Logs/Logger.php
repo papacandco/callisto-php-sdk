@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Callisto\Sdk\Logs;
 
 use Callisto\Sdk\ErrorReporter;
+use Callisto\Sdk\Support\SecureUrl;
 use Closure;
 use InvalidArgumentException;
 use Throwable;
@@ -26,8 +27,12 @@ use Throwable;
  * never reported to the error reporter and never logged through the logger.
  *
  * With no Logs key at all the logger is disabled and every call is a cheap
- * no-op. Half or malformed credentials fail fast at construction with an
+ * no-op. Half or malformed credentials, or an endpoint that is not https
+ * (http is accepted for localhost only: the secret travels in the
+ * Authorization header), fail fast at construction with an
  * {@see InvalidArgumentException}, the SDK's configuration error.
+ * {@see \Callisto\Sdk\Client} does not throw on these: it builds
+ * {@see disabled()} and warns once.
  */
 final class Logger
 {
@@ -46,6 +51,12 @@ final class Logger
     public const MAX_ATTRIBUTE_CHARS = 8_192;
     public const MAX_ATTRIBUTES = 128;
     public const MAX_DEPTH = 5;
+    /**
+     * Encoded values (scalars and containers, at every nesting level) per
+     * record. A reused sub-array counts each time it is visited, so a small
+     * structure that references one big array at every level cannot explode.
+     */
+    public const MAX_VALUES_PER_RECORD = 2048;
     public const PAUSE_SECONDS = 60;
     public const FLUSH_TIMEOUT = 5.0;
 
@@ -108,7 +119,9 @@ final class Logger
      * @param int $flushAt queued records that trigger a synchronous send
      * @param float $flushTimeout seconds one flush may spend sending before it drops the rest
      *
-     * @throws InvalidArgumentException on half or malformed credentials, or a bad endpoint
+     * @throws InvalidArgumentException on half or malformed credentials, or an endpoint
+     *         that is not https (http for localhost only); the message never
+     *         contains the key or the secret
      */
     public function __construct(
         ?string $accessKey = null,
@@ -146,8 +159,10 @@ final class Logger
                 'Callisto: logsSecret must be "sk_" followed by 48 lowercase hex characters (a Logs API key).'
             );
         }
-        if (!self::isHttpUrl($endpoint)) {
-            throw new InvalidArgumentException('Callisto: logsEndpoint must be an absolute http(s) URL.');
+        if (!SecureUrl::isAllowed($endpoint)) {
+            throw new InvalidArgumentException(
+                'Callisto: logsEndpoint must be an absolute https URL (http is accepted only for localhost).'
+            );
         }
 
         $this->enabled = $accessKey !== null;
@@ -170,6 +185,28 @@ final class Logger
             ];
             $this->envelopeHead = $this->buildEnvelopeHead();
         }
+    }
+
+    /**
+     * A disabled logger, whatever the environment says: every call is a no-op.
+     * What {@see \Callisto\Sdk\Client} falls back to when the logs settings
+     * are invalid.
+     */
+    public static function disabled(): self
+    {
+        return new self(
+            accessKey: '',
+            secret: '',
+            endpoint: self::DEFAULT_ENDPOINT,
+            serviceName: self::DEFAULT_SERVICE_NAME,
+            environment: '',
+            sender: new class implements Sender {
+                public function send(string $url, array $headers, string $body): int
+                {
+                    return 204; // never called: a disabled logger sends nothing
+                }
+            },
+        );
     }
 
     /** Whether a Logs key resolved (false: every call is a no-op). */
@@ -406,7 +443,8 @@ final class Logger
             'body' => ['stringValue' => self::truncate(self::stringify($message), self::MAX_BODY_CHARS)],
         ];
 
-        $kv = self::keyValues($attributes, 1, self::MAX_ATTRIBUTES);
+        $budget = self::MAX_VALUES_PER_RECORD;
+        $kv = self::keyValues($attributes, 1, $budget, self::MAX_ATTRIBUTES);
         if ($kv !== []) {
             $record['attributes'] = $kv;
         }
@@ -450,16 +488,18 @@ final class Logger
 
     /**
      * @param array<array-key, mixed> $map
+     * @param int $budget values left for this record (see MAX_VALUES_PER_RECORD);
+     *                    once spent, the remaining entries are dropped
      * @return list<array{key: string, value: array<string, mixed>}>
      */
-    private static function keyValues(array $map, int $depth, ?int $limit = null): array
+    private static function keyValues(array $map, int $depth, int &$budget, ?int $limit = null): array
     {
         $out = [];
         foreach ($map as $key => $value) {
-            if ($limit !== null && count($out) >= $limit) {
+            if (($limit !== null && count($out) >= $limit) || $budget <= 0) {
                 break;
             }
-            $any = self::anyValue($value, $depth);
+            $any = self::anyValue($value, $depth, $budget);
             if ($any === null) {
                 continue;
             }
@@ -470,15 +510,21 @@ final class Logger
     }
 
     /**
-     * Map a PHP value to an OTLP AnyValue; null means "omit".
+     * Map a PHP value to an OTLP AnyValue; null means "omit" (a null value, or
+     * the record's value budget is spent). Each value encoded, scalar or
+     * container, spends one unit of $budget.
      *
      * @return array<string, mixed>|null
      */
-    private static function anyValue(mixed $value, int $depth): ?array
+    private static function anyValue(mixed $value, int $depth, int &$budget): ?array
     {
-        if ($value === null) {
+        if ($value === null || $budget <= 0) {
             return null;
         }
+        if ($value instanceof \BackedEnum) {
+            return self::anyValue($value->value, $depth, $budget);
+        }
+        $budget--;
         if (is_bool($value)) {
             return ['boolValue' => $value];
         }
@@ -498,31 +544,97 @@ final class Logger
         if (is_string($value)) {
             return ['stringValue' => self::truncate($value, self::MAX_ATTRIBUTE_CHARS)];
         }
-        if ($value instanceof \BackedEnum) {
-            return self::anyValue($value->value, $depth);
-        }
         if (is_array($value) && $depth <= self::MAX_DEPTH) {
             if (array_is_list($value)) {
                 $values = [];
                 foreach ($value as $item) {
-                    $values[] = self::anyValue($item, $depth + 1) ?? new \stdClass();
+                    if ($budget <= 0) {
+                        break; // budget spent: the list is truncated
+                    }
+                    if ($item === null) {
+                        $budget--;
+                        $values[] = new \stdClass();
+                        continue;
+                    }
+                    $any = self::anyValue($item, $depth + 1, $budget);
+                    if ($any === null) {
+                        break;
+                    }
+                    $values[] = $any;
                 }
 
                 return ['arrayValue' => ['values' => $values]];
             }
 
-            return ['kvlistValue' => ['values' => self::keyValues($value, $depth + 1)]];
+            return ['kvlistValue' => ['values' => self::keyValues($value, $depth + 1, $budget)]];
         }
         if ($value instanceof \JsonSerializable && $depth <= self::MAX_DEPTH) {
             try {
-                return self::anyValue($value->jsonSerialize(), $depth + 1);
+                $budget++; // the serialized form is what counts
+                return self::anyValue($value->jsonSerialize(), $depth + 1, $budget);
             } catch (Throwable) {
+                $budget--;
                 // fall through to stringify
             }
         }
 
-        // Too deep, or a value with no AnyValue of its own: stringified.
+        // Too deep, or a value with no AnyValue of its own: stringified. A
+        // container is walked first: its values spend the same budget, and
+        // one that does not fit is dropped rather than serialized whole.
+        if (is_array($value) || (is_object($value) && !self::isStringLike($value))) {
+            $count = self::countValues($value, $budget + 1, 0);
+            if ($count > $budget + 1) {
+                $budget = 0;
+
+                return null;
+            }
+            $budget -= $count - 1;
+        }
+
         return ['stringValue' => self::truncate(self::stringify($value), self::MAX_ATTRIBUTE_CHARS)];
+    }
+
+    private static function isStringLike(object $value): bool
+    {
+        return $value instanceof \UnitEnum
+            || $value instanceof Throwable
+            || $value instanceof \DateTimeInterface
+            || $value instanceof \Stringable;
+    }
+
+    /**
+     * Values in $value (itself included), counting stops once past $limit.
+     * Object graphs are followed through public properties / jsonSerialize(),
+     * as json_encode() would.
+     */
+    private static function countValues(mixed $value, int $limit, int $count): int
+    {
+        $count++;
+        if ($count > $limit) {
+            return $count;
+        }
+        if (is_object($value) && !self::isStringLike($value)) {
+            try {
+                $value = $value instanceof \JsonSerializable ? $value->jsonSerialize() : get_object_vars($value);
+            } catch (Throwable) {
+                return $count;
+            }
+            if (!is_array($value) && !is_object($value)) {
+                return $count;
+            }
+            $count--; // the serialized form replaces the object
+            return self::countValues($value, $limit, $count);
+        }
+        if (is_array($value)) {
+            foreach ($value as $item) {
+                $count = self::countValues($item, $limit, $count);
+                if ($count > $limit) {
+                    return $count;
+                }
+            }
+        }
+
+        return $count;
     }
 
     private static function stringify(mixed $value): string
@@ -562,15 +674,5 @@ final class Logger
         }
 
         return mb_substr($value, 0, $limit - 1, 'UTF-8') . '…';
-    }
-
-    private static function isHttpUrl(string $url): bool
-    {
-        $parts = parse_url($url);
-        if ($parts === false || !isset($parts['scheme'], $parts['host']) || $parts['host'] === '') {
-            return false;
-        }
-
-        return in_array(strtolower($parts['scheme']), ['http', 'https'], true);
     }
 }

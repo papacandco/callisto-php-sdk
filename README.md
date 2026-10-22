@@ -747,6 +747,11 @@ context on each side — so the dashboard highlights exactly where the error occ
 window is omitted for the SDK's own transport errors, whose call sites could embed request
 data — see [PII guarantee](#pii-guarantee).)
 
+The source window is **masked** before it leaves the process, and you can turn it off
+entirely: see [Source context masking](#source-context-masking). Frame `file` paths are
+relative to the project root (the directory holding `vendor/`), like the culprit, so the
+server's directory layout is not sent.
+
 The first frame is the line that raised the error, inside the function that raised it; a
 PHP warning or notice turned into an `ErrorException` by an error handler points at the
 faulting line, not at the handler. Each frame is flagged `in_app` unless it lives under
@@ -762,7 +767,9 @@ request route is used only when no frame is in your code.
 ### Enabling
 
 Pass a DSN (constructor argument or env var). The DSN **is** the full ingest URL
-(`{APP_URL}/apps/{id}?key={public_key}`):
+(`{APP_URL}/apps/{id}?key={public_key}`). It must be **https**: plain `http` is accepted only
+for `localhost`, `127.0.0.1`, `::1` and `*.localhost` hosts. Any other `http` DSN disables
+reporting and emits one `E_USER_WARNING` (the warning never quotes the DSN); nothing throws.
 
 ```php
 use Callisto\Sdk\Client;
@@ -809,9 +816,15 @@ When the corresponding argument is omitted (or `null`), it is resolved from the 
 
 | Argument           | Env var                      | Default | Meaning                                                     |
 | ------------------ | ---------------------------- | ------- | ---------------------------------------------------------- |
-| `errorDsn`         | `CALLISTO_APP_ERROR_DSN`         | none    | Ingest DSN. Absent (or not a valid URL) → reporting disabled (no-op). |
+| `errorDsn`         | `CALLISTO_APP_ERROR_DSN`         | none    | Ingest DSN, https (http for localhost only). Absent, not a valid URL, or insecure → reporting disabled (no-op). |
 | `captureUnhandled` | `CALLISTO_CAPTURE_UNHANDLED` | `false` | Install the global unhandled-exception / fatal handler.    |
 | `environment`      | `CALLISTO_ENVIRONMENT`       | none    | Optional tag included in `context.environment`.            |
+| `sendSourceContext` | `CALLISTO_SEND_SOURCE_CONTEXT` | `true` | Attach the (masked) source window to frames. `false` sends frames without source. |
+| `sendDefaultPii`   | `CALLISTO_SEND_DEFAULT_PII`  | `false` | Let the framework integrations send the authenticated user's e-mail. The user id is always sent. |
+
+`Client`, `Callisto::init()` and `new ErrorReporter(...)` all take `sendSourceContext` and
+`sendDefaultPii` as named arguments; the Laravel provider also reads
+`services.callisto.send_source_context` / `services.callisto.send_default_pii`.
 
 ### Public API
 
@@ -846,6 +859,64 @@ The reporter **never transmits** your `clientId`, `apiKey`, the `Authorization` 
 error response `body`, `status_code`, the HTTP `method`, and the request `path` may leave the
 process. This is enforced and covered by tests.
 
+For inbound requests captured by the framework integrations, header and query values are
+redacted:
+
+- by **key name**: anything matching `authorization`, `cookie`, `secret`, `token`, `password`,
+  `passwd`, `api_key`, `access_key`, `private_key`, `key` (as a whole word or a `-` / `_`
+  segment: `key`, `api_key`, `x-key`, but not `keyboard` or `monkey`), `bearer`, `credential`,
+  `signature`, `csrf`, `session`, `php-auth-*`;
+- by **value shape**, whatever the key: a value starting with `Bearer `, or a `sk_…` / `pk_…`
+  key, is replaced with `[Filtered]`, and the other patterns of the
+  [source masker](#source-context-masking) apply too (URL passwords, AWS key ids…);
+- **recursively**: a nested query value (`a[password]=x`) or a JSON value
+  (`filter={"token":"x"}`) is redacted at every level and sent as JSON.
+
+The request URL is sent without its query string, and any `user:password@` in it is masked.
+
+### Source context masking
+
+Every source line the reporter sends (`context_line`, `pre_context`, `post_context`) goes
+through a pattern masker that replaces the secret part with `[Filtered]`:
+
+| Pattern | Example | Sent as |
+| --- | --- | --- |
+| Callisto keys `sk_…` / `pk_…` (16+ hex) | `'sk_0011…'` | `'[Filtered]'` |
+| AWS access key id `AKIA…` | `'AKIAIOSFODNN7EXAMPLE'` | `'[Filtered]'` |
+| `Bearer <token>` (the word is kept) | `Bearer eyJ…` | `Bearer [Filtered]` |
+| PEM private key (`-----BEGIN … PRIVATE KEY-----`) | the BEGIN line and the key body | `[Filtered]` (whole lines) |
+| URL credentials (the password) | `postgres://app:hunter2@db` | `postgres://app:[Filtered]@db` |
+| assignment to a sensitive name (`=`, `:`, `=>`) | `$password = 'hunter2';` / `'api_key' => 'x'` / `TOKEN=abc` | `$password = '[Filtered]';` … |
+| quoted string of 40+ characters of `[A-Za-z0-9+/=_-]` | a long base64 / hex token | `'[Filtered]'` |
+
+"Sensitive name" is the same key list as the request redaction above. Variables, function
+calls and `null` / `true` / `false` after a sensitive name are left readable
+(`$token = getenv('TOKEN');` is code, not a secret). Masking is pattern-based, so it is a
+safety net, not a guarantee: **do not hard-code secrets**. To send no source at all:
+
+```php
+$callisto = new Client(/* … */, sendSourceContext: false);
+// or: Callisto::init(sendSourceContext: false);
+// or: CALLISTO_SEND_SOURCE_CONTEXT=false
+```
+
+### User context and PII (opt-in e-mail)
+
+The framework integrations attach the authenticated user **id** to each captured error. The
+user's **e-mail is not sent unless you opt in** with `sendDefaultPii: true` (or
+`CALLISTO_SEND_DEFAULT_PII=true`, or `services.callisto.send_default_pii` in Laravel). A user
+you pass yourself with `setUser([...])` is sent as you give it.
+
+The integrations set the user on **every** capture, to nothing when the request has no
+authenticated user, and clear it when the request ends (Laravel `terminating`, Symfony
+`kernel.terminate`). In a long-running runtime (Octane, RoadRunner, FrankenPHP worker mode, a
+queue worker) one request's user is never reported on another request's error. If you call
+`setUser()` yourself in such a runtime, clear it at the end of each request
+(`setUser(null)`).
+
+The client IP (explicit, or from `Cf-Connecting-Ip` / `X-Forwarded-For` / `X-Real-Ip`) and
+the server hostname are still sent with each event.
+
 ### Framework integration
 
 For web apps, prefer wiring the reporter into your framework's exception pipeline instead of the
@@ -871,9 +942,15 @@ with `dsn` / `environment` keys.)
 # config/services.yaml
 services:
     Callisto\Sdk\Framework\Symfony\CallistoExceptionListener:
+        arguments:
+            $tokenStorage: '@?security.token_storage'   # optional: report the user id
         tags:
             - { name: kernel.event_listener, event: kernel.exception, method: onKernelException }
+            - { name: kernel.event_listener, event: kernel.terminate, method: onKernelTerminate }
 ```
+
+The `kernel.terminate` listener clears the user at the end of each request (see
+[User context and PII](#user-context-and-pii-opt-in-e-mail)).
 
 **BowPHP** — report from your configured error handler (no middleware). Bow renders uncaught
 exceptions through the class set as `error_handle` in `config/app.php`; add one line to its
@@ -887,6 +964,7 @@ class ErrorHandle extends \Bow\Application\Exception\BaseErrorHandler
     public function handle($exception): mixed
     {
         CallistoErrorHandler::report($exception); // report to Callisto, then render as usual
+        // To attach the user id: CallistoErrorHandler::report($exception, null, $user);
         // ... your existing rendering
     }
 }
@@ -940,10 +1018,20 @@ Each setting is taken from the argument, then from the environment:
 | `environment` | `environment` | `CALLISTO_ENVIRONMENT` | none |
 
 - No key and no secret: logs are **disabled**. Every call is a cheap no-op and nothing is sent.
-- Only one of the two, a value that is not a well-formed `pk_` / `sk_` key, or an endpoint that
-  is not an absolute `http(s)` URL: the constructor throws `InvalidArgumentException` (the same
-  configuration error as missing messaging credentials), so a typo does not silently lose every
-  log.
+- The endpoint must be **https**: the secret travels in the `Authorization` header. Plain
+  `http` is accepted only for `localhost`, `127.0.0.1`, `::1` and `*.localhost` (a local
+  collector).
+- Invalid settings are: only one of the two, a value that is not a well-formed `pk_` / `sk_`
+  key, or an endpoint that is not an https URL (http for localhost only). What happens then
+  depends on who builds the logger:
+  - **standalone `new Logger(...)`**: the constructor throws `InvalidArgumentException` (the
+    same configuration error as missing messaging credentials), so a typo does not silently lose
+    every log;
+  - **the messaging `Client`**: it **never throws because of the logs settings**, so a bad
+    `CALLISTO_LOGS_*` in the environment cannot take SMS/OTP down. `$client->logs` is a disabled
+    no-op logger and one `E_USER_WARNING` is emitted (`Callisto: logs disabled, …`); the
+    warning never contains the key or the secret. Missing messaging credentials still throw as
+    before.
 - `serviceName` is sent as the OTel resource `service.name`, `environment` as
   `deployment.environment.name`.
 
@@ -992,7 +1080,11 @@ strings, booleans, integers, floats, `null` (omitted), lists and maps (nested up
 other values are converted to strings.
 
 Limits: the message is cut to 32 768 characters and each string attribute to 8 192 (the cut
-ends with `…`), at most 128 attributes per record.
+ends with `…`), at most 128 attributes per record, and at most 2 048 encoded values per record
+across all attributes and nesting levels (every scalar and every list/map counts, a reused
+sub-array each time it appears). Once the budget is spent, lists and maps are cut and later
+attributes are dropped, so a small structure that reuses a big array at every level cannot
+blow up a log call.
 
 ### Trace correlation
 

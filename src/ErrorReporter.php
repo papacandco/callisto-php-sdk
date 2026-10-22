@@ -8,6 +8,9 @@ use Callisto\Sdk\Error\GuzzleSender;
 use Callisto\Sdk\Error\Sender;
 use Callisto\Sdk\Exception\CallistoException;
 use Callisto\Sdk\Exception\RateLimitException;
+use Callisto\Sdk\Support\SecretMasker;
+use Callisto\Sdk\Support\SecureUrl;
+use Callisto\Sdk\Support\Warning;
 use Throwable;
 
 /**
@@ -20,14 +23,19 @@ use Throwable;
  * failures and NEVER throws.
  *
  * When the DSN is absent or not a well-formed URL, every method is a cheap no-op.
+ * The DSN must be https; plain http is accepted for localhost only. An http
+ * DSN on any other host disables the reporter with one E_USER_WARNING.
  *
  * PII rule (hard): this reporter NEVER transmits clientId / apiKey / the
- * Authorization header / the outgoing request body.
+ * Authorization header / the outgoing request body. The source window is
+ * pattern-masked ({@see SecretMasker}) and can be turned off
+ * (`sendSourceContext`, CALLISTO_SEND_SOURCE_CONTEXT=false). Header and query
+ * values are redacted by key name and by value shape, recursively.
  */
 final class ErrorReporter
 {
     public const NAME = 'callisto-php/sdk';
-    public const VERSION = '1.4.0';
+    public const VERSION = '1.5.0';
     public const LANGUAGE = 'php';
 
     private const LEVELS = ['fatal', 'error', 'warning', 'info'];
@@ -39,40 +47,60 @@ final class ErrorReporter
     private const MAX_SOURCE_BYTES = 2_000_000;
 
     /** Replacement for any redacted header/query value. */
-    private const REDACTED = '[Filtered]';
-
-    /** Header/query keys whose value must never be transmitted. */
-    private const SENSITIVE_KEYS = [
-        'authorization', 'cookie', 'set-cookie', 'proxy-authorization',
-        'x-api-key', 'x-csrf-token', 'x-xsrf-token',
-        'php-auth-pw', 'php-auth-user',
-    ];
-
-    /** Key-name patterns that also force redaction. */
-    private const SENSITIVE_KEY_PATTERN = '/authoriz|authentic|auth[-_]?(pw|user|pass)|cookie|secret|token|password|passwd|api[-_]?key|csrf|session/i';
+    private const REDACTED = SecretMasker::FILTERED;
 
     /** Caps to keep the request block bounded. */
     private const MAX_MAP_ITEMS = 50;
     private const MAX_VALUE_BYTES = 1024;
 
+    /** Nesting followed when redacting a nested query value; deeper is filtered. */
+    private const MAX_REDACT_DEPTH = 5;
+
+    private const JSON_FLAGS = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE;
+
     private readonly ?string $dsn;
     private readonly Sender $sender;
+    private readonly bool $sendSourceContext;
+    private readonly bool $sendDefaultPii;
 
     /** @var array<string, mixed>|null */
     private ?array $user = null;
 
+    /**
+     * @param bool|null $sendSourceContext attach the (masked) source window to
+     *        frames; null reads CALLISTO_SEND_SOURCE_CONTEXT, default true
+     * @param bool|null $sendDefaultPii let the framework integrations send the
+     *        authenticated user's e-mail; null reads CALLISTO_SEND_DEFAULT_PII,
+     *        default false (the user id is always sent)
+     */
     public function __construct(
         ?string $dsn,
         private readonly ?string $environment = null,
         ?Sender $sender = null,
+        ?bool $sendSourceContext = null,
+        ?bool $sendDefaultPii = null,
     ) {
-        $this->dsn = self::isValidDsn($dsn) ? $dsn : null;
+        $this->dsn = self::acceptDsn($dsn);
         $this->sender = $sender ?? new GuzzleSender();
+        $this->sendSourceContext = $sendSourceContext ?? self::envBool('CALLISTO_SEND_SOURCE_CONTEXT', true);
+        $this->sendDefaultPii = $sendDefaultPii ?? self::envBool('CALLISTO_SEND_DEFAULT_PII', false);
     }
 
     public function isEnabled(): bool
     {
         return $this->dsn !== null;
+    }
+
+    /** Whether frames carry a source window (`sendSourceContext`). */
+    public function sendsSourceContext(): bool
+    {
+        return $this->sendSourceContext;
+    }
+
+    /** Whether the integrations may send the authenticated user's e-mail (`sendDefaultPii`). */
+    public function sendsDefaultPii(): bool
+    {
+        return $this->sendDefaultPii;
     }
 
     /**
@@ -198,7 +226,7 @@ final class ErrorReporter
         // it would violate the hard no-request-body guarantee. Framework-caught
         // application exceptions keep it on — their requests carry only
         // method/path — so the failing code is shown with the error line in focus.
-        $stacktrace = $this->stacktrace($e, $withSource);
+        $stacktrace = $this->stacktrace($e, $withSource && $this->sendSourceContext);
         if ($stacktrace !== []) {
             $payload['stacktrace'] = $stacktrace;
         }
@@ -210,7 +238,7 @@ final class ErrorReporter
                 'path' => $request['path'],
             ];
             if (isset($request['url']) && is_string($request['url'])) {
-                $req['url'] = $this->stripQuery($request['url']);
+                $req['url'] = SecretMasker::maskLine($this->stripQuery($request['url']));
             }
             if (isset($request['query']) && is_array($request['query']) && $request['query'] !== []) {
                 $req['query_string'] = $this->redactMap($request['query'], false);
@@ -304,7 +332,9 @@ final class ErrorReporter
      * the error, which the dashboard opens and highlights. Each frame carries
      * function / file / line / in_app, and — when the source file is readable —
      * a Sentry-style source window around its line (`pre_context`,
-     * `context_line`, `post_context`, up to self::CONTEXT_LINES each side).
+     * `context_line`, `post_context`, up to self::CONTEXT_LINES each side),
+     * pattern-masked. `file` is relative to the project root, like the culprit,
+     * so the server's directory layout does not leave the machine.
      *
      * @param bool $withSource Whether to attach the source window (off for
      *                         transport errors — see buildExceptionPayload).
@@ -316,6 +346,9 @@ final class ErrorReporter
         foreach ($this->frames($e) as $frame) {
             if ($withSource && $frame['file'] !== null && $frame['line'] !== null) {
                 $frame += $this->sourceContext($frame['file'], $frame['line']);
+            }
+            if ($frame['file'] !== null) {
+                $frame['file'] = $this->relativePath($frame['file']);
             }
             $frames[] = $frame;
         }
@@ -450,10 +483,16 @@ final class ErrorReporter
         $index = $line - 1; // 0-based offset of the error line
         $start = max(0, $index - self::CONTEXT_LINES);
 
+        [$pre, $contextLine, $post] = SecretMasker::maskSourceWindow(
+            array_map('strval', array_values(array_slice($lines, $start, $index - $start))),
+            (string) $lines[$index],
+            array_map('strval', array_values(array_slice($lines, $index + 1, self::CONTEXT_LINES))),
+        );
+
         return [
-            'pre_context' => array_values(array_slice($lines, $start, $index - $start)),
-            'context_line' => (string) $lines[$index],
-            'post_context' => array_values(array_slice($lines, $index + 1, self::CONTEXT_LINES)),
+            'pre_context' => $pre,
+            'context_line' => $contextLine,
+            'post_context' => $post,
         ];
     }
 
@@ -475,18 +514,52 @@ final class ErrorReporter
         $this->sender->send($this->dsn, $payload);
     }
 
-    private static function isValidDsn(?string $dsn): bool
+    /**
+     * The DSN to post to, or null (reporter disabled): absent, not a URL, or
+     * plain http on a host that is not local. The last case warns once; the
+     * warning never quotes the DSN, whose query carries the ingest key.
+     */
+    private static function acceptDsn(?string $dsn): ?string
     {
-        if ($dsn === null || $dsn === '') {
+        if ($dsn === null || $dsn === '' || filter_var($dsn, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+        if (!SecureUrl::isAllowed($dsn)) {
+            Warning::emit(
+                'Callisto: error reporting disabled, the error DSN must be an https URL '
+                . '(http is accepted only for localhost).'
+            );
+
+            return null;
+        }
+
+        return $dsn;
+    }
+
+    private static function envBool(string $name, bool $default): bool
+    {
+        $raw = getenv($name);
+        if ($raw === false || $raw === '') {
+            return $default;
+        }
+        $raw = strtolower(trim($raw));
+        if (in_array($raw, ['1', 'true', 'yes', 'on'], true)) {
+            return true;
+        }
+        if (in_array($raw, ['0', 'false', 'no', 'off'], true)) {
             return false;
         }
 
-        return filter_var($dsn, FILTER_VALIDATE_URL) !== false;
+        return $default;
     }
 
     /**
-     * Redact a header/query map: sensitive keys' values become [Filtered];
-     * other values are flattened (arrays joined) and length-capped. The map size
+     * Redact a header/query map: sensitive keys' values become [Filtered], and
+     * so does any value shaped like a secret (`Bearer …`, `sk_…`, `pk_…`)
+     * whatever its key; the other values are pattern-masked. A list of scalars
+     * is joined (a multi-value header); a nested map (`a[password]=x`) or a
+     * JSON object/array in a value (`filter={"token":"x"}`) is redacted
+     * recursively and sent as JSON. Values are length-capped and the map size
      * is capped. When $titleCaseKeys, header names are normalized to Title-Case.
      *
      * @param array<array-key, mixed> $map
@@ -503,13 +576,11 @@ final class ErrorReporter
             $count++;
             $rawKey = (string) $key;
             $name = $titleCaseKeys ? $this->titleCaseHeader($rawKey) : $rawKey;
-            if ($this->isSensitiveKey($rawKey)) {
+            if (SecretMasker::isSensitiveKey($rawKey)) {
                 $out[$name] = self::REDACTED;
                 continue;
             }
-            $flat = is_array($value)
-                ? implode(', ', array_map(static fn ($v): string => (string) $v, $value))
-                : (string) $value;
+            $flat = $this->flattenValue($value);
             if (strlen($flat) > self::MAX_VALUE_BYTES) {
                 $flat = substr($flat, 0, self::MAX_VALUE_BYTES);
                 // Drop a possibly-split trailing multibyte sequence so the value
@@ -523,14 +594,93 @@ final class ErrorReporter
         return $out;
     }
 
-    private function isSensitiveKey(string $key): bool
+    /** One header/query value as a redacted string. */
+    private function flattenValue(mixed $value): string
     {
-        $lower = strtolower($key);
-        if (in_array($lower, self::SENSITIVE_KEYS, true)) {
-            return true;
+        if (!is_array($value)) {
+            return $this->redactString($this->scalarString($value), 1);
+        }
+        $scalars = array_is_list($value)
+            && array_filter($value, static fn (mixed $v): bool => is_array($v) || is_object($v)) === [];
+        if ($scalars) {
+            return implode(', ', array_map(
+                fn (mixed $v): string => $this->redactString($this->scalarString($v), 1),
+                $value,
+            ));
         }
 
-        return preg_match(self::SENSITIVE_KEY_PATTERN, $lower) === 1;
+        return $this->encodeJson($this->redactTree($value, 1));
+    }
+
+    /**
+     * Redact a nested value: sensitive keys are filtered at every level,
+     * strings are masked (and decoded again when they hold JSON).
+     *
+     * @param array<array-key, mixed> $tree
+     * @return array<array-key, mixed>|string
+     */
+    private function redactTree(array $tree, int $depth): array|string
+    {
+        if ($depth > self::MAX_REDACT_DEPTH) {
+            return self::REDACTED;
+        }
+        $out = [];
+        $count = 0;
+        foreach ($tree as $key => $value) {
+            if ($count >= self::MAX_MAP_ITEMS) {
+                break;
+            }
+            $count++;
+            if (is_string($key) && SecretMasker::isSensitiveKey($key)) {
+                $out[$key] = self::REDACTED;
+            } elseif (is_array($value)) {
+                $out[$key] = $this->redactTree($value, $depth + 1);
+            } elseif (is_string($value)) {
+                $out[$key] = $this->redactString($value, $depth + 1);
+            } elseif ($value === null || is_bool($value) || is_int($value) || is_float($value)) {
+                $out[$key] = $value;
+            } else {
+                $out[$key] = $this->redactString($this->scalarString($value), $depth + 1);
+            }
+        }
+
+        return $out;
+    }
+
+    /** A string value: a JSON object/array is redacted as a tree, anything else is masked. */
+    private function redactString(string $value, int $depth): string
+    {
+        $trimmed = ltrim($value);
+        if ($trimmed !== '' && ($trimmed[0] === '{' || $trimmed[0] === '[')) {
+            $decoded = json_decode($value, true, 64);
+            if (is_array($decoded)) {
+                return $this->encodeJson($this->redactTree($decoded, $depth));
+            }
+        }
+
+        return SecretMasker::maskValue($value);
+    }
+
+    private function scalarString(mixed $value): string
+    {
+        return match (true) {
+            $value === null => '',
+            is_bool($value) => $value ? 'true' : 'false',
+            is_scalar($value) => (string) $value,
+            $value instanceof \Stringable => (string) $value,
+            default => get_debug_type($value),
+        };
+    }
+
+    /** @param array<array-key, mixed>|string $value */
+    private function encodeJson(array|string $value): string
+    {
+        if (is_string($value)) {
+            return $value;
+        }
+        $json = json_encode($value, self::JSON_FLAGS);
+
+        return $json === false ? self::REDACTED : $json;
     }
 
     private function titleCaseHeader(string $name): string

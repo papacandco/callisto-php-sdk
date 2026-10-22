@@ -32,18 +32,24 @@ final class Callisto
      *
      * @param bool|null $captureUnhandled install global uncaught-exception /
      *        fatal-error handlers (only when the DSN is valid). Defaults off.
+     * @param bool|null $sendSourceContext attach the masked source window
+     *        (CALLISTO_SEND_SOURCE_CONTEXT, default true)
+     * @param bool|null $sendDefaultPii let the framework integrations send the
+     *        user's e-mail (CALLISTO_SEND_DEFAULT_PII, default false)
      */
     public static function init(
         ?string $dsn = null,
         ?string $environment = null,
         ?bool $captureUnhandled = null,
         ?Sender $sender = null,
+        ?bool $sendSourceContext = null,
+        ?bool $sendDefaultPii = null,
     ): void {
         $dsn = $dsn ?? (getenv('CALLISTO_APP_ERROR_DSN') ?: null);
         $environment = $environment ?? (getenv('CALLISTO_ENVIRONMENT') ?: null);
         $captureUnhandled = $captureUnhandled ?? self::envBool('CALLISTO_CAPTURE_UNHANDLED', false);
 
-        $reporter = new ErrorReporter($dsn, $environment, $sender);
+        $reporter = new ErrorReporter($dsn, $environment, $sender, $sendSourceContext, $sendDefaultPii);
         self::$reporter = $reporter;
 
         if ($captureUnhandled && $reporter->isEnabled() && !self::$unhandledInstalled) {

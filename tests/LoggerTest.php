@@ -128,10 +128,10 @@ class LoggerTest extends BaseTestCase
               { "key": "deployment.environment.name", "value": { "stringValue": "production" } },
               { "key": "telemetry.sdk.name", "value": { "stringValue": "callisto-sdk" } },
               { "key": "telemetry.sdk.language", "value": { "stringValue": "php" } },
-              { "key": "telemetry.sdk.version", "value": { "stringValue": "1.4.0" } }
+              { "key": "telemetry.sdk.version", "value": { "stringValue": "1.5.0" } }
             ]},
             "scopeLogs": [{
-              "scope": { "name": "callisto-sdk", "version": "1.4.0" },
+              "scope": { "name": "callisto-sdk", "version": "1.5.0" },
               "logRecords": [{
                 "timeUnixNano": "1760745600000000000",
                 "observedTimeUnixNano": "1760745600000000000",
@@ -159,7 +159,7 @@ class LoggerTest extends BaseTestCase
 
     public function testVersionIsBumped(): void
     {
-        $this->assertSame('1.4.0', Logger::VERSION);
+        $this->assertSame('1.5.0', Logger::VERSION);
         $this->assertSame(ErrorReporter::VERSION, Logger::VERSION);
     }
 
@@ -187,7 +187,7 @@ class LoggerTest extends BaseTestCase
             $request['headers']['Authorization'],
         );
         $this->assertSame('application/json', $request['headers']['Content-Type']);
-        $this->assertSame('callisto-sdk-php/1.4.0', $request['headers']['User-Agent']);
+        $this->assertSame('callisto-sdk-php/1.5.0', $request['headers']['User-Agent']);
     }
 
     public function testDefaultEndpoint(): void
@@ -622,10 +622,28 @@ class LoggerTest extends BaseTestCase
         new Logger(sender: $this->sender);
     }
 
-    public function testClientWithHalfLogsCredentialsFailsFast(): void
+    // SDK-05: the client never throws because of the logs settings; it
+    // disables the logger and warns once (LogsConfigurationTest covers the env).
+    public function testClientWithHalfLogsCredentialsDisablesTheLogger(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        new Client(clientId: 'cid', apiKey: 'key', logsAccessKey: self::PK);
+        $warnings = [];
+        set_error_handler(static function (int $no, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+
+            return true;
+        }, E_USER_WARNING);
+        try {
+            $client = new Client(clientId: 'cid', apiKey: 'key', logsAccessKey: self::PK, logsSender: $this->sender);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertFalse($client->logs->isEnabled());
+        $this->assertCount(1, $warnings);
+        $this->assertStringNotContainsString(self::PK, $warnings[0]);
+        $client->logs->info('x');
+        $client->flush();
+        $this->assertSame([], $this->sender->requests);
     }
 
     // Environment resolution

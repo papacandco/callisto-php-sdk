@@ -1,0 +1,8 @@
+# Keep dev-only files out of the Composer dist archive (SDK-14).
+/tests export-ignore
+/.github export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/phpunit.xml export-ignore
+/.phpunit.result.cache export-ignore
+/composer.lock export-ignore

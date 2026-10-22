@@ -78,7 +78,8 @@ class CallistoIntegrationTest extends TestCase
             ['id' => '7', 'email' => 'a@b.com'],
         );
 
-        $this->assertSame(['id' => '7', 'email' => 'a@b.com'], $sender->last()['user']);
+        // SDK-13: the e-mail is opt-in, the id is always sent.
+        $this->assertSame(['id' => '7'], $sender->last()['user']);
     }
 
     public function testDisabledIntegrationIsNoOp(): void

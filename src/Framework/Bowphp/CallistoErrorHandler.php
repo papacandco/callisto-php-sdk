@@ -26,7 +26,10 @@ use Throwable;
  *
  * It reports with the current request's method/path, skips client-error (4xx)
  * HTTP exceptions via {@see CallistoIntegration::shouldReport}, and returns so
- * your handler renders the error page exactly as before.
+ * your handler renders the error page exactly as before. Pass the
+ * authenticated user as the third argument to attach its id (the e-mail only
+ * with sendDefaultPii); without one the event carries no user, so a reused
+ * worker never reports a previous request's user.
  *
  * With no configured integration it builds one from CALLISTO_APP_ERROR_DSN /
  * CALLISTO_ENVIRONMENT; call {@see using()} once at boot to supply your own.
@@ -50,10 +53,14 @@ final class CallistoErrorHandler
      * Report an exception to Callisto (best-effort, never throws). Intended to be
      * called from the `error_handle` handler's handle() method.
      */
-    public static function report(Throwable $e, ?CallistoIntegration $integration = null): void
+    public static function report(Throwable $e, ?CallistoIntegration $integration = null, ?object $user = null): void
     {
         try {
-            ($integration ?? self::shared())->captureUnhandled($e, self::requestFrom(self::currentRequest()));
+            ($integration ?? self::shared())->captureUnhandled(
+                $e,
+                self::requestFrom(self::currentRequest()),
+                CallistoIntegration::user($user),
+            );
         } catch (Throwable) {
             // Reporting must never disturb the host app's error rendering.
         }

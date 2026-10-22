@@ -143,7 +143,8 @@ class ReporterTest extends BaseTestCase
         }
 
         $frames = $this->sender->lastPayload()['stacktrace'];
-        $this->assertSame(__FILE__, $frames[0]['file']);
+        // Relative to the project root, like the culprit (SDK-10).
+        $this->assertSame('tests/ReporterTest.php', $frames[0]['file']);
         $this->assertSame($line, $frames[0]['line']);
         $this->assertSame(self::class . '->failingCall', $frames[0]['function']);
         $this->assertTrue($frames[0]['in_app']);
