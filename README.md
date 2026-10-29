@@ -183,6 +183,8 @@ $msg = $callisto->sms()->getStatus('msg_abc123');
 echo $msg->status;
 ```
 
+An id that does not exist, belongs to another organization or is not a UUID throws [`NotFoundException`](#error-handling) (HTTP `404`), the same in all three cases.
+
 ---
 
 ### `otp()`
