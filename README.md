@@ -1,4 +1,4 @@
-# callisto/sdk (PHP)
+# callisto-php/sdk (PHP)
 
 Official Callisto Signal SDK for PHP 8.1+. Two capabilities in one package:
 
@@ -15,7 +15,7 @@ Official Callisto Signal SDK for PHP 8.1+. Two capabilities in one package:
 ## Install
 
 ```bash
-composer require callisto/sdk
+composer require callisto-php/sdk
 ```
 
 ## Configuration
